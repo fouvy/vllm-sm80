@@ -2,6 +2,7 @@
 """CPU-only exact candidate test, run with applied pinned SOURCE_TREE argument."""
 import ast, bisect, os, sys
 from collections import defaultdict
+from collections.abc import Iterable, Mapping  # helper signatures are exec'd below
 from dataclasses import dataclass
 from enum import Enum
 from itertools import groupby, product
