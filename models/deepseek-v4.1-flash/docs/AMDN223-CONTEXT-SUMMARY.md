@@ -128,7 +128,23 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
 #   kv-cache-memory 2200000000, DSpark K=5, --jit-monitor-verbose
 ```
 
-## 7. 下一步行动（按优先级，2026-11-27 用户确认的驱动实验阶梯）
+## 7.5 二分实验结论（2026-11-27 下午，Bug A 触发条件排查）
+
+在 223 重启后的干净环境下跑了两个最小复现实验（脚本在 `/mnt/models/modelscope/vllm/p2p/`）：
+
+| 实验 | 内容 | 结果 |
+|---|---|---|
+| `bugA-repro-cases.sh` | 裸调 `dequant_marlin_mxfp8`（真实形状）| ✅ 全部 PASS 8ms——**kernel+驱动裸跑正常** |
+| `bugA-repro-pinned.py` | + Engram pinned（cudaHostAlloc mapped 24G / cudaHostRegister hugepage 24G / D2H / 清理）| ✅ 5 phase 全过 |
+| `bugA-repro-nccl-capture.py` | + 4卡 NCCL(HOSTSHM) / cudagraph capture / graph 内含 dequant / replay | ✅ 全过（torchrun --nproc-per-node 4）|
+
+**结论**：vLLM 层所有组件单独都不触发；剩余唯一差异 = cmpunlocker 驱动的 0x20B5 payload（FMA 写 + SM-RECONFIG，README 标注"需验证"）与完整进程状态的交互。**注意**：170HX（0x20C2）payload 曾跑通完整推理（GNmac-lab deepseek-v41-flash-1017-cmp170hx recipe，EXL3 栈，10 月），故嫌疑集中在 **0x20B5 分支的 payload**。
+
+**关键运维教训**：卡死状态下 kill -9 vLLM 进程 → **整机僵死**（第 3 次，11-27 11:05，BMC 强制重启恢复）。卡死时的正确操作：先 py-spy 取证，然后直接 BMC 断电重启，**不要在卡死状态下杀进程**。
+
+**Engram 数据事故**：NAS 上 model-00047/00048 两个分片（101.5G×2）**曾不存在**（软链删除后暴露），11-26 深夜从本地拷回（rsync --bwlimit=300MB/s，~18 分钟，字节数校验一致）。⚠️ NAS 上曾缺失原因未查明（可能被其它进程清理），本地 /opt/dsv41 副本保留作为保险。
+
+## 7.6 下一步行动（按优先级，2026-11-27 用户确认的驱动实验阶梯）
 
 1. **拉起服务验证 Bug A workaround**：Pure TP4 + MXFP8 降级三件套 + Engram 本地盘
    ——如果能健康启动并服务，本机部署完成（性能跑基准对照）
