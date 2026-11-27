@@ -128,17 +128,27 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
 #   kv-cache-memory 2200000000, DSpark K=5, --jit-monitor-verbose
 ```
 
-## 7. 下一步行动（按优先级）
+## 7. 下一步行动（按优先级，2026-11-27 用户确认的驱动实验阶梯）
 
 1. **拉起服务验证 Bug A workaround**：Pure TP4 + MXFP8 降级三件套 + Engram 本地盘
    ——如果能健康启动并服务，本机部署完成（性能跑基准对照）
 2. **若再卡在 layers.14 Engram**：说明 Bug A workaround 不完整，需要 py-spy 再取证
    （可能要把 Engram `cpu_offload=false` 或 pinned 换 `cudaHostAlloc` 路径做二分）
-3. **内核 BUG: Bad page map 追查**：嫌疑= cmpunlocker 解锁驱动（见 §5 修正）。
-   对照实验：① 换官方原版 615.71.09 跑一次看是否复现；② 试去掉
-   `RmForceEnableGen2/RMPcieLinkSpeed` 强改链路参数；③ `NVreg_EnableGpuFirmware=0`
-   （GSP 关闭）。issue #2 补充内核证据时需注明是解锁驱动环境
-4. **观察项**：zram 192G 是否被大量使用（内存压力指示器）；edac 计数器保持 0
+3. **驱动对照实验阶梯**（2026-11-27 与用户商定，按顺序执行）：
+   - **阶梯①：原版驱动对照**（信息量最大、成本最低、不动硬件）——装官方原版
+     615.71.09（包在 `/mnt/models/nvidia/`，版本号相同纯对照）→ 跑同样负载 →
+     看 Bug A / Bad page map 是否复现：复现=问题在别处；不复现=解锁驱动实锤。
+     注意：需停 GLM 服务（llm 用户，GPU 5,6,7,9）+ 重启一次；原版驱动下 20c2 卡
+     没有 80G 解锁，但 GLM 每卡只用 ~4.7G，大概率无影响（需 llm 用户确认）
+   - **阶梯②（终态改造）：全刷 A100 ROM + 单一解锁驱动**——把 5,6,7,9 也刷成
+     A100 ROM，全机单一卡型后用 `cmpunlocker-615-a100name-power-20261121`
+     （单卡型解锁驱动，消除 mixed profile 的 devId 分流/dual-gate 补丁层）。
+     不作为第一个实验的原因：刷完再出问题无法区分是 ROM、payload 还是别的
+   - 附加可试项（原版对照之后）：去掉 `RmForceEnableGen2/RMPcieLinkSpeed`
+     强改链路参数；`NVreg_EnableGpuFirmware=0`（GSP 关闭）
+4. **issue #2 补充**：内核 Bad page map 证据 + Bug A 追加时，**必须注明是
+   cmpunlocker 解锁驱动环境**（不能用"官方 615.71.09 bug"的措辞，会误导作者）
+5. **观察项**：zram 192G 是否被大量使用（内存压力指示器）；edac 计数器保持 0
    （内存硬件健康）
 
 ## 8. 运维备忘
