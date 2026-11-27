@@ -43,7 +43,7 @@
 | 3 | 170HX | 同上+md5 中断 | 服务跑了 35 分钟，一次 2.3K prefill 触发运行时死锁 | GPU 100%/80W 假占用 |
 | 4 | 170HX | 拷贝分片时 | cp 进程 D 状态 + 整机僵死（bad page cache）| 强制重启 |
 | 5 | 170HX×4 换 A100 后 | P2P 开 | Pure TP4 首启：capture 卡 21 分钟→6.5 小时死循环 | 见 §4 bug A |
-| 6 | A100 | MXFP8 降级 | 尚未验证（机器重启后待跑）| **下一步** |
+| 6 | A100 | MXFP8 降级三件套+Engram 本地盘 | **第 7 轮（11-27 09:38）：warmup 期卡死在 cuModuleLoadData**——Triton 编译完 fused_q_kv_rmsnorm 后向 GPU 加载 cubin 永久阻塞，4 worker 在 libcuda 空转烧 CPU（utime 500/5s）、GPU 100%/70W 假占用；间隔 40s 两次抓栈同点=真 hang | 新 bug 签名：与 Bug A（kernel launch 阻塞）**不同位置、同一模式**（libcuda 内空转不返回）。显存 79.4G/80G 近满时触发。MXFP8 降级已生效（没再卡 dequant kernel），撞上了更底层的驱动问题——解锁驱动嫌疑进一步加重 |
 
 ## 4. 已定性的三个 Bug（均记录在 issue #2）
 
