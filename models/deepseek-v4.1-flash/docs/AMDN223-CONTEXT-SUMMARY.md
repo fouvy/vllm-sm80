@@ -88,10 +88,18 @@ MM_SWAPENTS val:-171（swap 计数为负=记账破坏）, MM_SHMEMPAGES val:512
 - **pte 值形态异常**（如 `3adf3a963ba23b17`——低位 flags 区域出现不该有的位）
 - **关键排除项**：EDAC 计数器 mc0/mc1 的 CE/UE 全为 0，journal 无 MCE 硬件错误
   → **主机内存硬件无 ECC 错误记录**（不是比特翻转）
-- **最可能根因**：NVIDIA 驱动（615.71.09，open kernel module，SEC2_DEBUG 启动的
-  GSP）在进程退出时对 UVM/pinned 页的引用计数处理有 bug —— 4 次整机僵死都在
-  vLLM worker 大量使用 pinned/共享内存后被强杀的场景，且 pmd `20348b2067`
-  只出现了 4 个唯一值（说明是同一片映射区域反复出问题）
+- **最可能根因（2026-11-27 修正）**：223 上的驱动**不是官方 615.71.09**，而是
+  cmpunlocker-615 合并版自编译模块（`/mnt/models/nvidia/cmpunlocker-615/
+  cmpunlocker-615-mixed-gen4-20261121.tar.gz`，上游 2c7e2ec + sec2/bar1/gen3post
+  patch）。且 `/etc/modprobe.d/cmp-gen3.conf` 里
+  `RmForceEnableGen2=1;RMPcieLinkSpeed=0xF;CmpGen3=1;ForceP2P=0x11` + `cmp_pcie_gen=4`：
+  - **FMA/SM 解锁 payload 对 0x20B5（A100-ROM 卡）也生效**（README 明确 gate 含
+    0x20B5）——我们的卡是 170HX 刷 A100 ROM + FMA 解锁，GSP init 时被写寄存器
+  - **ForceP2P=0x11 在驱动层强制开 P2P**——即使 NCCL_P2P_DISABLE=1（NCCL 层），
+    驱动仍虚报 P2P 能力
+  - 之前"官方 open module UVM/pinned 引用计数 bug"的怀疑作废；嫌疑集中在
+    **解锁 payload / 链路强改与进程退出路径的交互**。对照实验方向：用官方原版
+    615.71.09（同版本号）跑一次看 Bad page map 是否复现
 
 ## 6. 关键文件与路径
 
@@ -126,9 +134,10 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
    ——如果能健康启动并服务，本机部署完成（性能跑基准对照）
 2. **若再卡在 layers.14 Engram**：说明 Bug A workaround 不完整，需要 py-spy 再取证
    （可能要把 Engram `cpu_offload=false` 或 pinned 换 `cudaHostAlloc` 路径做二分）
-3. **内核 BUG: Bad page map 追查**：怀疑 NVIDIA open kernel module 615.71.09 在
-   进程退出时的 UVM/pinned 引用计数 bug——可试：升级/降级驱动、把 GSP firmware
-   关掉（`NVreg_EnableGpuFirmware=0`）、或给 issue #2 补充这条内核证据
+3. **内核 BUG: Bad page map 追查**：嫌疑= cmpunlocker 解锁驱动（见 §5 修正）。
+   对照实验：① 换官方原版 615.71.09 跑一次看是否复现；② 试去掉
+   `RmForceEnableGen2/RMPcieLinkSpeed` 强改链路参数；③ `NVreg_EnableGpuFirmware=0`
+   （GSP 关闭）。issue #2 补充内核证据时需注明是解锁驱动环境
 4. **观察项**：zram 192G 是否被大量使用（内存压力指示器）；edac 计数器保持 0
    （内存硬件健康）
 
