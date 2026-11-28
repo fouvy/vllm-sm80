@@ -80,6 +80,40 @@ ssh amdn223 '/home/fouvy/vllm-switch.sh list'
   但每次升级后仍应 `grep -c 'self.deferred_step = (scheduler_output' $SP/v1/engine/core.py` 确认返回 1
 - 覆盖后必须重启（运行中的进程已把旧代码载入内存）
 
+### 1.3 all-reduce 后端 A/B（`AR_MODE`，2026-11-28 实测）
+
+启动脚本里有开关：`AR_MODE=lamport`（默认）| `nccl`。
+
+| 模式 | all-reduce 路径 | 环境变量 |
+|---|---|---|
+| **lamport**（默认）| CuTe Lamport P2P | `AMPERE_PCIE_COLLECTIVES=force` + `NCCL_P2P_LEVEL=SYS` |
+| nccl | PyNCCL | 不设 `AMPERE_PCIE_COLLECTIVES` + `NCCL_P2P_LEVEL=SYS` |
+
+**实测结果（HBM 1728MHz，nccl 跑两组取平均，对 lamport 基线）：**
+
+| mode | c=1 | c=8 | c=32 |
+|---|---:|---:|---:|
+| prose | -16.8% | -31.4% | -31.9% |
+| code | -5.3% | -40.9% | -30.6% |
+| counting | -6.7% | -40.3% | -28.5% |
+| prefill 64K | +2.3% | — | — |
+
+**PyNCCL 除 prefill 持平外，decode 全面劣化。** 启动时 VLLM 会打印：
+
+```
+DSV41: PCIe peers traverse CPU root complex (NVML topology=NODE);
+disabling CuTe Lamport P2P collectives and falling back to PyNCCL
+(fine-grained 16B P2P writes congest cross-RC interconnects;
+ set VLLM_DSV41_AMPERE_PCIE_COLLECTIVES=force to override)
+```
+
+**这条 fallback 建议对 decode 场景是错的**——它的前提是「16B 细粒度写拥塞」，
+但实测大 M 时 Lamport 远优于 PyNCCL。**保持 `force`，别被这条警告带偏。**
+
+> 动机：torch profiler 显示 decode 每步 TwoShot all-reduce 占 2.38ms（25%），
+> 曾怀疑是 Lamport 在 NODE 拓扑下劣化所致。A/B 证明恰恰相反——
+> 那 2.38ms 已是优化后的结果。
+
 ## 2. 运维通道
 
 - SSH `amdn223`（fouvy 免密）；**root 操作**：`ssh amdn223 'sudo -u hushu723 sudo <cmd>'`
@@ -217,8 +251,11 @@ mailbox P2P 在 20b5 的完整解锁方法、force/SYS 的调优数据（c=32 +7
 | **apt 403** | 清华源封了本内网 IPv4 出口；走本机 8118 代理（已配置）|
 | **三棵源码树版本不同** | `/home/fouvy/vllm-build-v41`=552020c（旧）、`/mnt/.../vllm-build-v41-new`=642216a（**实际安装源**）；查版本只看 `direct_url.json`，见 §1.1 |
 | **别拿目录名当版本** | `vllm-build-v41-new` 的 "-new" 只是命名，真实版本要 md5 比对；误判会导致性能分析全错 |
-| **重启前不清 cache 会更慢** | 模型 475GiB 装不进 161GiB 内存，残留 page cache 拖慢 NFS 冷读；启动脚本已内置 evict，见 §5.1 |
+| **重启前不清 cache 会更慢** | 模型 475GiB 装不进 161GiB 内存，残留 page cache 拖慢 NFS 冷读；启动脚本已内置 evict，见 §5.2 |
+| **NFS read_ahead 默认 128 太慢** | 调到 4096 顺序读 +250%（314→1101 MB/s）；已持久化 `/etc/tmpfiles.d/nfs-readahead.conf`，见 §5.1 |
+| **不要用 nocache / O_DIRECT** | 实测比 page cache 慢 28%，且与 mmap 不兼容会让 safetensors 加载失败，见 §5.1 |
 | **`shutdown -h` 后要手动开机** | `-h` 是 poweroff 不是 reboot；超频的 PLM 写入需冷启动 POSTBL 窗口 |
+| **`AR_MODE` 默认 lamport 别改** | PyNCCL 对照实测 decode 全面劣化 5~41%（c=8/32 最惨），见 §1.2 |
 
 ## 5. 关键数字（对照基准）
 
@@ -263,18 +300,53 @@ mailbox P2P 在 20b5 的完整解锁方法、force/SYS 的调优数据（c=32 +7
 | P2P 带宽 | 25 GB/s | mailbox，内容校验 PASS |
 | 8 卡 SM 合计 | 968 | 610 下 = fuse 潜力上限 |
 | **HBM 频率** | **1728 MHz** | NDIV 64，2026-11-28 超频；原 1512 MHz |
-| **启动耗时** | **~24 分钟** | 冷 page cache（1011s 权重 + warmup）；有残留 cache 时更慢，见下表 |
+| **启动耗时** | **~24 分钟**（read_ahead 修复前）| 权重 1011s；**调 read_ahead=4096 后预计降到 ~500-600s**，见 §5.1 |
 | P2P 缓存校验 | 0.6 s | 同 boot 内二次检查 |
 | 实际 profile | `tp4_fused` | `auto` 在 `642216a` 下解析结果（§1.1）|
 | 无 LMCache | — | README 基准带 LMCache，prefill 不可直接比 |
 
-### 5.1 启动前必须清 page cache（2026-11-28 实测）
+### 5.1 NFS read_ahead 是加载速度的主因（2026-11-28 实测，**收益最大**）
+
+**结论：`read_ahead_kb` 从 128 调到 4096，NFS 顺序读吞吐 314 → 1101 MB/s（+250%）。**
+
+已持久化到 `/etc/tmpfiles.d/nfs-readahead.conf`，重启自动生效：
+
+```bash
+# 立即生效（无需重启）
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/nfs-readahead.conf
+# 验证
+for d in /sys/class/bdi/0:*/read_ahead_kb; do cat $d; done   # 应全为 4096
+```
+
+实测方法（每组读 256 MiB × 6 个分片，**每次读前用 posix_fadvise 驱逐 cache**，
+排除命中干扰）：
+
+| read_ahead | 吞吐 | 相对基线 |
+|---|---:|---:|
+| 128 KB（默认）| 314 MB/s | — |
+| **4096 KB** | **1101 MB/s** | **+250%** |
+| 16384 KB | 1057 MB/s | +237%（过犹不及）|
+
+4096 KB 已接近 10 GbE 链路上限（1250 MB/s）。**16384 反而略降，4096 是最优点。**
+
+换算：511 GB 权重 ÷ 1101 MB/s ≈ **465 秒**（原 1011 秒）。下次重启可验证实际耗时。
+
+> ⚠️ **`nocache` / `O_DIRECT` 是错的方向**：实测 `iflag=direct` 只有 **279 MB/s**，
+> 比 page cache 的 386 MB/s 还慢 28%；且 `O_DIRECT` 与 `mmap` 不兼容，
+> safetensors 加载会直接 `EINVAL` 失败。`nocache` 通过 LD_PRELOAD 拦截**所有** open()，
+> 连 `.so` 加载都会被影响，风险极高。**page cache 已经是 NFS 上最快的读法。**
+
+### 5.2 启动前清 page cache（辅助，收益小于 5.1）
 
 模型 **475 GiB** 远大于可用内存 **161 GiB**。上一轮加载留下的 page cache 是
-装不进内存的残留脏页，新文件读入时触发反复 evict 写回，**反而拖慢 NFS 顺序读**。
+装不进内存的残留脏页，新文件读入时触发反复 evict 写回，**拖慢 NFS 顺序读**。
 
-实测对比：冷 cache 启动权重加载 **1011 s（16分51秒）**，总启动约 24 分钟；
-此前记录的 35 分钟（权重 29 分）就是受残留 cache 拖累。
+实测：冷 cache 启动权重加载 **1011 s**；此前记录的 35 分钟（权重 29 分）
+是受残留 cache 拖累。**但与 read_ahead 的 +250% 相比，这项目前看是次要因素。**
+
+> 补充（2026-11-28 实测）：4 个 TP worker 的 `read_bytes` 合计 511 GB，
+> 与模型 475 GiB 基本相等 —— **各 worker 读的是不同分片，没有重复读**，
+> 所以 page cache 本来也起不到跨进程去重的作用。
 
 **启动脚本已内置**（`CACHE_POLICY=evict` 默认）：
 
