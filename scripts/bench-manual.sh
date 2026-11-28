@@ -237,14 +237,18 @@ for (const f of fs.readdirSync(dir)) {
     try { rows.push(JSON.parse(s)); } catch {}
   }
 }
+// prefill 行的字段是 prompt_tokens_each / aggregate_prefill_tok_s，
+// 不是 prompt_tokens / prefill_tok_s（decode 行才没有这些）
 const prefills = rows.filter(r => r.mode === "prefill")
-  .sort((a, b) => a.prompt_tokens[0] - b.prompt_tokens[0]);
+  .sort((a, b) => (a.prompt_tokens_each?.[0] ?? 0) - (b.prompt_tokens_each?.[0] ?? 0));
 if (prefills.length) {
   console.log("**Cold Prefill**\n");
   console.log("| Prompt | TTFT (s) | Prefill tok/s | cached |");
   console.log("|---:|---:|---:|---:|");
   for (const r of prefills) {
-    console.log(`| ${r.prompt_tokens[0].toLocaleString("en-US")} | ${r.ttft_avg_s.toFixed(3)} | **${r.prefill_tok_s.toFixed(1)}** | ${(r.cached_tokens_each||[])[0] ?? "?"} |`);
+    const pt = r.prompt_tokens_each?.[0] ?? "?";
+    const tps = r.aggregate_prefill_tok_s ?? r.prefill_tok_s;
+    console.log(`| ${pt.toLocaleString?.("en-US") ?? pt} | ${r.ttft_avg_s.toFixed(3)} | **${tps.toFixed(1)}** | ${r.cached_tokens_each?.[0] ?? "?"} |`);
   }
   console.log("");
 }
