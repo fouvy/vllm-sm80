@@ -156,22 +156,42 @@ grep -iE "nccl.*timeout|watchdog" /tmp/dsv41.log | tail -5
 
 换卡后 `CUDA_VISIBLE_DEVICES` 同步更新（脚本 `GPUS=`），并重跑 `bench-gpu all --quick` 验证。
 
-### P2 — HBM 超频（长测通过后）
+### P2 — HBM 超频 ✅ **已于 2026-11-28 17:04 完成并验证**
 
-当前 HBM 1512 MHz（NDIV 56），220/222 的 170HX 跑 1728（+14% 带宽）。
+**当前状态：HBM 1728 MHz（NDIV 64），8/8 卡全部生效。**
 
 ```bash
+# 已执行（2026-11-28 16:56 安装，17:04 冷启动后生效）
 cd /home/fouvy/cmpunlocker-a100-minimal
-sudo ./install.sh --sm-unlock --p2p --mclk-ndiv=64    # 1728 MHz
+sudo ./install.sh --sm-unlock --p2p --mclk-ndiv=64
 sudo shutdown -h now
-# 验收：dmesg | grep HBMPLL_OC  → "done, 12 FBPAs at NDIV=64" + post-GSP lock=1
-#       gpu-tune HBM 列 → 1728
-#       bench-gpu 0 --quick  → Global Read 1574 → ~1800 GB/s
+
+# 验收记录（全部通过）：
+#   dmesg | grep HBMPLL_OC → 8 卡均 "start NDIV 56->64 (1512->1728 MHz)"
+#                             + "done, 12 FBPAs at NDIV=64 (1728 MHz)"
+#                             + post-GSP lock=1
+#   hbm_mclk get → NDIV 64 (1728 MHz) COEFF 0x00014001 lock 1
+#                  PLM 0xffffffdf (host-write enabled)  ← 超频前是 BLOCKED
+#   nvidia-smi clocks.mem → 全部 1728 MHz
+#   SM 数 → 0-3 卡 126/126/126/126（推理组，fuse 上限）
+#   Xid / 内核错误 → 0 条
 ```
 
-**注意**：运行时直写不可用（A100 GSP init 后收回 UNICAST PLM 的 L0 写权限，
-验证过 `0xffffffdf→0xffffffcf`、MEM_GATE `0xffffffff→0x0`）。只能编译期。
-风险：有 `cmpSafe=1` 应急开关 + `../remove.sh --yes` 回退；逐档 59→64→68，每档 memtest。
+**注意**：运行时直写不可用（A100 GSP init 后收回 UNICAST PLM 的 L0 写权限）。
+只能编译期。风险：有 `cmpSafe=1` 应急开关 + `../remove.sh --yes` 回退。
+
+**回退方式**：
+```bash
+cd /home/fouvy/cmpunlocker-a100-minimal
+sudo ./install.sh --sm-unlock --p2p --mclk-ndiv=56   # 回到 1512 MHz
+sudo shutdown -h now
+```
+
+**待验证**：超频对吞吐的实际增益尚未测量（超频后服务刚拉起，需重跑
+`scripts/bench-manual.sh --quick` 与超频前基线对比）。
+超频前基线（2026-11-28 16:52, 1512 MHz）：
+c=1 prose 190.0 / code 403.2 / counting 456.5；
+c=32 prose 1669.7 / code 3368.5 / counting 3676.6。
 
 ### P3 — 核心超频（可选）
 
@@ -197,6 +217,8 @@ mailbox P2P 在 20b5 的完整解锁方法、force/SYS 的调优数据（c=32 +7
 | **apt 403** | 清华源封了本内网 IPv4 出口；走本机 8118 代理（已配置）|
 | **三棵源码树版本不同** | `/home/fouvy/vllm-build-v41`=552020c（旧）、`/mnt/.../vllm-build-v41-new`=642216a（**实际安装源**）；查版本只看 `direct_url.json`，见 §1.1 |
 | **别拿目录名当版本** | `vllm-build-v41-new` 的 "-new" 只是命名，真实版本要 md5 比对；误判会导致性能分析全错 |
+| **重启前不清 cache 会更慢** | 模型 475GiB 装不进 161GiB 内存，残留 page cache 拖慢 NFS 冷读；启动脚本已内置 evict，见 §5.1 |
+| **`shutdown -h` 后要手动开机** | `-h` 是 poweroff 不是 reboot；超频的 PLM 写入需冷启动 POSTBL 窗口 |
 
 ## 5. 关键数字（对照基准）
 
@@ -214,20 +236,66 @@ mailbox P2P 在 20b5 的完整解锁方法、force/SYS 的调优数据（c=32 +7
 > 且线上实际版本是 `642216a`（非 552020c），**已含 Ring AR**——所以差距不是"版本落后"，
 > 需重新定位。完整对照：
 
-| c=32 | 我们实测 | 最新 README | 达成率 |
+| c=32 | 我们实测（1512MHz） | 最新 README | 达成率 |
 |---|---:|---:|---:|
-| prose | 1,759 | 1,980 | 89% |
-| code | 3,371 | 3,624 | 93% |
-| counting | 3,687 | 4,310 | 86% |
+| prose | 1,670 | 1,980 | 84% |
+| code | 3,369 | 3,624 | 93% |
+| counting | 3,677 | 4,310 | 85% |
+
+> 上表为 **2026-11-28 16:52 `bench-manual.sh --quick`**（HBM 1512 MHz 超频前基线）。
+> 16:52 与 03:21 两次实测 code/counting 复现误差 <0.3%，环境稳定可信。
+> **超频到 1728 MHz（+14.3% 带宽）后的数据待补。**
+
+**低并发是主要短板**（这一模式指向内存带宽受限）：
+
+| | c=1 | c=8 | c=32 |
+|---|---:|---:|---:|
+| prose | 68% | 76% | 84% |
+| code | 65% | 93% | 93% |
+| counting | 64% | 88% | 85% |
+
+> c=1 小 batch 时几乎全部时间在等 KV cache 读写内存 → 完全带宽受限；
+> c=32 计算与内存可重叠，带宽差距被稀释。prose 的 acc 只有 ~1.9（每步 2 token），
+> 单位 token 内存压力最大，故落后最多；code/counting acc 5.5~5.9，c=32 已到 93%。
 
 | 其他 | 值 | 备注 |
 |---|---|---|
 | P2P 带宽 | 25 GB/s | mailbox，内容校验 PASS |
 | 8 卡 SM 合计 | 968 | 610 下 = fuse 潜力上限 |
-| 启动耗时 | ~35 分钟 | 权重 29 分（NFS 4×467G 读放大）|
+| **HBM 频率** | **1728 MHz** | NDIV 64，2026-11-28 超频；原 1512 MHz |
+| **启动耗时** | **~24 分钟** | 冷 page cache（1011s 权重 + warmup）；有残留 cache 时更慢，见下表 |
 | P2P 缓存校验 | 0.6 s | 同 boot 内二次检查 |
 | 实际 profile | `tp4_fused` | `auto` 在 `642216a` 下解析结果（§1.1）|
-| P2P 带宽 | 25 GB/s | mailbox，内容校验 PASS |
+| 无 LMCache | — | README 基准带 LMCache，prefill 不可直接比 |
+
+### 5.1 启动前必须清 page cache（2026-11-28 实测）
+
+模型 **475 GiB** 远大于可用内存 **161 GiB**。上一轮加载留下的 page cache 是
+装不进内存的残留脏页，新文件读入时触发反复 evict 写回，**反而拖慢 NFS 顺序读**。
+
+实测对比：冷 cache 启动权重加载 **1011 s（16分51秒）**，总启动约 24 分钟；
+此前记录的 35 分钟（权重 29 分）就是受残留 cache 拖累。
+
+**启动脚本已内置**（`CACHE_POLICY=evict` 默认）：
+
+```bash
+# 手动查看/清理
+ssh amdn223 '/miniconda3/envs/vllm-dsv41-a100-v2/bin/python \
+  /mnt/models/modelscope/vllm-sm80/scripts/warm-model-cache.py --status'
+ssh amdn223 '/miniconda3/envs/vllm-dsv41-a100-v2/bin/python \
+  /mnt/models/modelscope/vllm-sm80/scripts/warm-model-cache.py --evict --sync'
+
+# 启动脚本里控制
+CACHE_POLICY=skip bash deepseek_v41_flash_tep4.sh   # 跳过
+CACHE_POLICY=warm bash deepseek_v41_flash_tep4.sh   # 反向预读（本机无意义，模型装不下）
+```
+
+实测效果：48 个文件 475 GiB，耗时 **33 s**，命中率 57.5% → 0%，
+释放 **155 GiB** buff/cache，运行中的服务 health 保持 200 不受影响。
+
+> **为什么不用 `sync; echo 3 > drop_caches`**：需要 root（llm 用户无 sudo），
+> 且会清掉**全系统** cache 影响其他服务。`posix_fadvise(DONTNEED)` 只作用于
+> 指定文件，普通用户即可。
 | 8 卡 SM 合计 | 968 | 610 下 = fuse 潜力上限 |
 | 启动耗时 | ~35 分钟 | 权重 29 分（NFS 4×467G 读放大）|
 | P2P 缓存校验 | 0.6 s | 同 boot 内二次检查 |
