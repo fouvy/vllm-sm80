@@ -267,8 +267,14 @@ if (Object.keys(byMode).length) {
     const cells = modeOrder.filter(m => byMode[m]).map(m => {
       const r = byMode[m].find(x => x.concurrency === c);
       if (!r) return "—";
-      const stepMs = (r.full_batch_step_s ?? r.per_request_step_s ?? 0);
-      return `${r.full_batch_tok_s.toFixed(1)} / ${stepMs.toFixed(2)} / ${r.accepted_tokens_per_step.toFixed(2)}`;
+      // full_batch_step_s 是「步/秒」，不是「秒/步」。官方脚本的换算是 1000/step_s。
+      const stepS = r.full_batch_step_s ?? r.per_request_step_s;
+      const stepMs = stepS ? 1000 / stepS : NaN;
+      // code/prose 可能提前 EOS，completion 不足 max_tokens，full_batch 交集窗口偏短，
+      // 此时附上 output_tok_s（含 TTFT 与 drain）作为参考。
+      const early = r.completion_tokens_total < r.requests * (r.max_tokens_per_request ?? 0) * 0.95;
+      const note = early ? ` (early-eos, out=${r.output_tok_s.toFixed(1)})` : "";
+      return `${r.full_batch_tok_s.toFixed(1)} / ${stepMs.toFixed(2)} / ${r.accepted_tokens_per_step.toFixed(2)}${note}`;
     });
     console.log(`| **${c}** | ${cells.join(" | ")} |`);
   }
