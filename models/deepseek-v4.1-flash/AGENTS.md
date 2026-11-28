@@ -80,39 +80,88 @@ ssh amdn223 '/home/fouvy/vllm-switch.sh list'
   但每次升级后仍应 `grep -c 'self.deferred_step = (scheduler_output' $SP/v1/engine/core.py` 确认返回 1
 - 覆盖后必须重启（运行中的进程已把旧代码载入内存）
 
-### 1.3 all-reduce 后端 A/B（`AR_MODE`，2026-11-28 实测）
+### 1.3 all-reduce 路径（`AR_MODE`，2026-11-29 更新）
 
-启动脚本里有开关：`AR_MODE=lamport`（默认）| `nccl`。
+**当前默认：`AR_MODE=lamport` → `VLLM_DSV41_AMPERE_PCIE_COLLECTIVES=1` → `pcie_node` 拓扑。**
 
-| 模式 | all-reduce 路径 | 环境变量 |
-|---|---|---|
-| **lamport**（默认）| CuTe Lamport P2P | `AMPERE_PCIE_COLLECTIVES=force` + `NCCL_P2P_LEVEL=SYS` |
-| nccl | PyNCCL | 不设 `AMPERE_PCIE_COLLECTIVES` + `NCCL_P2P_LEVEL=SYS` |
+#### 背景：为什么从 `force` 改成 `1`
 
-**实测结果（HBM 1728MHz，nccl 跑两组取平均，对 lamport 基线）：**
+我们的卡各占独立 PCIe root port（NODE 拓扑）。老的 `TwoShotAllReduce` 是 **All-to-All**：
+每张卡同时向另外 3 张卡写 16B 小包 → 12 条流并发 → **AMD EPYC NBIO posted-write
+credit 耗尽** → 吞吐崩塌。torch profiler 显示 decode 每步 TwoShot 占 **2.38ms（25%）**，
+这就是 issue #6 里那「4ms 固定开销」的来源。
 
-| mode | c=1 | c=8 | c=32 |
+upstream **PR #8** 的修法是把 All-to-All 换成**严格 1 对 1 逐跳**：
+
+| 行数 | 路径 | 跳数 |
+|---|---|---:|
+| ≤ 2（draft 步）| **RecDouble**（`rank^1` → `rank^2`）| 2 |
+| ≥ 3（verify/multi-stream）| **Ring**（`0→1→2→3→0` 绕两圈）| 6 |
+
+并发降为 1 条/卡 → credit 永不耗尽。**多绕 5 跳，但不拥塞，反而快 13.6×**（PR 微基准）。
+
+#### 环境变量取值
+
+| 值 | 行为 |
+|---|---|
+| **`1`（当前默认）** | 拓扑检查：跨 RC 且 `world_size==4` → `pcie_node`（Ring+RecDouble）；否则 `pcie` |
+| `ring` | 无条件强制 `pcie_node`（跳过检查）|
+| `force` | **老路径**（`pcie`，All-to-All TwoShot，即拥塞源）|
+| 不设 | 拓扑检查失败时 fallback PyNCCL |
+
+#### 实测结果（2026-11-29，HBM 1728MHz，PR #8 补丁前后）
+
+| 指标 | 补丁前 | 补丁后 | 变化 |
 |---|---:|---:|---:|
-| prose | -16.8% | -31.4% | -31.9% |
-| code | -5.3% | -40.9% | -30.6% |
-| counting | -6.7% | -40.3% | -28.5% |
-| prefill 64K | +2.3% | — | — |
+| **counting c=1** | 476.0 | **630.4** | **+32.4%** |
+| **code c=1** | 423.9 | **559.5** | **+32.0%** |
+| prose c=1 | 200.2 | 227.0 | +13.4% |
+| prose c=8 | 853.1 | **1018.1** | **+19.3%** |
+| code c=8 | 2077.1 | 1945.5 | −6.3% |
+| counting c=8 | 2503.3 | 2310.0 | −7.7% |
+| counting c=32 | 3704.9 | 3456.9 | −6.7% |
+| **prefill 64K** | 9375.7 | 9153.6 | **−2.4%** |
+| **prefill 128K** | 9343.6 | 9103.7 | **−2.6%** |
 
-**PyNCCL 除 prefill 持平外，decode 全面劣化。** 启动时 VLLM 会打印：
+用户实际对话场景（`~/git/system/test_tps.py`，流式 4096 token）：**229.8 → 281 tok/s（+22%）**，
+首次超过 README prose c=1 的 278.3。
 
+#### 取舍（已确认维持现状）
+
+- **收益**：c=1 decode +32%，正好是流式对话的场景
+- **代价**：c=8 code/counting −7%，prefill −2.5%（首字延迟 +0.14s @128K）
+- 原因：Ring 6 跳在大数据量时是纯开销，只在**小 batch + 拥塞敏感**时占优
+- **结论**：用户最多用到 c=8，且以 prose 类长文本为主（c=8 prose 反而 +19%），净收益明确
+
+#### 改过的文件（3 个，PR #8 补丁）
+
+| 文件 | 改动 |
+|---|---|
+| `all_reduce.py` | `pcie_node` 分支 + `RecDoubleAllReducePostCollapse` + `RingAllReduceW2SplitKPostCollapse` |
+| `columns.py` | `pcie_node` 下 `size > 64` 跳过 `AmpereAllGather`（lm_head 走 NCCL Ring，10.3×）|
+| `mhc.py` | `use_recdouble_oneshot=(topo == "pcie_node")` |
+
+> ⚠️ PR #8 的 diff 基于 `5470fe0`（比我们的 642216a 新），hunk #10 需手工补：
+> 在 `self.w2_splitk_kernels` 循环里追加 `self.ring_w2_splitk_kernels[...] = _ring_w2_splitk_kernel(...)`
+
+#### 回滚
+
+```bash
+ssh amdn223 'bash /mnt/models/modelscope/vllm-sm80/scripts/rollback-pr8.sh --dry-run'  # 预演
+ssh amdn223 'bash /mnt/models/modelscope/vllm-sm80/scripts/rollback-pr8.sh'            # 执行
+# 然后重启服务
 ```
-DSV41: PCIe peers traverse CPU root complex (NVML topology=NODE);
-disabling CuTe Lamport P2P collectives and falling back to PyNCCL
-(fine-grained 16B P2P writes congest cross-RC interconnects;
- set VLLM_DSV41_AMPERE_PCIE_COLLECTIVES=force to override)
-```
 
-**这条 fallback 建议对 decode 场景是错的**——它的前提是「16B 细粒度写拥塞」，
-但实测大 M 时 Lamport 远优于 PyNCCL。**保持 `force`，别被这条警告带偏。**
+备份在 `/home/fouvy/pr8-backup-<时间戳>/`（3 个原始 `.py`）。
 
-> 动机：torch profiler 显示 decode 每步 TwoShot all-reduce 占 2.38ms（25%），
-> 曾怀疑是 Lamport 在 NODE 拓扑下劣化所致。A/B 证明恰恰相反——
-> 那 2.38ms 已是优化后的结果。
+#### 附：PyNCCL 对照（2026-11-28，已被 PR #8 方案取代，保留作参考）
+
+全走 PyNCCL（`AR_MODE=nccl`）时 decode 掉 5~41%，prefill 持平。因为 NCCL 单次
+all-reduce 66µs，而 Ring Lamport 只要 13~34µs。**NCCL 只适合 lm_head 那种大块传输。**
+
+> 注意：VLLM 启动时那条「falling back to PyNCCL」的警告，对 decode 场景是误导——
+> 它的前提（16B 写拥塞）是对的，但结论（换 PyNCCL）会把 decode 打得更惨。
+> 正确做法是用 PR #8 的 Ring+RecDouble，而不是 PyNCCL。
 
 ## 2. 运维通道
 
@@ -255,45 +304,48 @@ mailbox P2P 在 20b5 的完整解锁方法、force/SYS 的调优数据（c=32 +7
 | **不要调 NFS read_ahead** | 默认 128 是对的。调 4096 会让真实并发加载慢 3 倍（3.5→1.2 Gb/s），见 §5.1 |
 | **不要用 nocache / O_DIRECT** | 实测比 page cache 慢 28%，且与 mmap 不兼容会让 safetensors 加载失败，见 §5.1 |
 | **`shutdown -h` 后要手动开机** | `-h` 是 poweroff 不是 reboot；超频的 PLM 写入需冷启动 POSTBL 窗口 |
-| **`AR_MODE` 默认 lamport 别改** | PyNCCL 对照实测 decode 全面劣化 5~41%（c=8/32 最惨），见 §1.2 |
+| **`AR_MODE` 用默认 lamport（`COLLECTIVES=1`）** | 走 PR #8 的 `pcie_node` Ring+RecDouble；改成 `force` 会退回 All-to-All 拥塞路径，c=1 掉 32%。见 §1.3 |
+| **PR #8 补丁改了 3 个 .py** | `all_reduce.py`/`columns.py`/`mhc.py`，重装 vllm 会丢失；用 `rollback-pr8.sh --list` 查备份，见 §1.3 |
 
 ## 5. 关键数字（对照基准）
 
-| 指标 | 值 | 备注 |
+| 指标 | 值（2026-11-29，PR #8 后） | 备注 |
 |---|---|---|
-| decode c=1 prose | 184 tok/s | 旧版对照；详见下表 |
-| decode c=8 code | 1,999 tok/s | 旧版对照 |
-| decode c=32 counting | 3,687 tok/s | 旧版对照 |
-| prefill 128K | 8,959 tok/s | 旧版对照 |
+| decode c=1 prose | **227.0 tok/s** | 9.66 ms/步，acc 1.93 |
+| decode c=1 code | **559.5 tok/s** | 9.96 ms/步 |
+| decode c=1 counting | **630.4 tok/s** | 9.42 ms/步，acc 5.88 |
+| decode c=8 prose | 1018.1 tok/s | 13.64 ms/步 |
+| decode c=8 counting | 2310.0 tok/s | 20.75 ms/步 |
+| decode c=32 counting | 3456.9 tok/s | 55.52 ms/步 |
+| prefill 64K / 128K | 9153.6 / 9103.7 tok/s | c=1, cold |
+| 实际对话（test_tps.py）| **281 tok/s** | 流式 4096 token，**已超 README 的 278.3** |
 
-> **数值口径（2026-11-28 修正）**：上表是 11-28 03:21 实测（`/tmp/std-bench-p2pforce.jsonl`），
-> 当时对照的 README 已过时。**最新 README（`origin/main@14049d3`）已涨到 c=32
-> prose 1,980 / code 3,624 / counting 4,310**，我们对应 1,759 / 3,371 / 3,687（86~93%）。
->
-> 且线上实际版本是 `642216a`（非 552020c），**已含 Ring AR**——所以差距不是"版本落后"，
-> 需重新定位。完整对照：
+**vs 最新 README（`origin/main@14049d3`）达成率：**
 
-| c=32 | 我们实测（1512MHz） | 最新 README | 达成率 |
+| mode | c=1 | c=8 | c=32 |
 |---|---:|---:|---:|
-| prose | 1,670 | 1,980 | 84% |
-| code | 3,369 | 3,624 | 93% |
-| counting | 3,677 | 4,310 | 85% |
+| prose | 81.6% | 92.7% | 89.3% |
+| code | **90.0%** | 90.9% | 86.1% |
+| counting | **87.7%** | 83.5% | 80.2% |
 
-> 上表为 **2026-11-28 16:52 `bench-manual.sh --quick`**（HBM 1512 MHz 超频前基线）。
-> 16:52 与 03:21 两次实测 code/counting 复现误差 <0.3%，环境稳定可信。
-> **超频到 1728 MHz（+14.3% 带宽）后的数据待补。**
+> 相较 11-28 的基线（c=1 只有 66~72%），PR #8 补丁把低并发差距从 ~30% 收窄到 10~18%。
+> 剩余差距推测仍是 NODE 拓扑（无共享 PCIe switch）导致，已在 issue #6 追问作者硬件。
 
-**低并发是主要短板**（这一模式指向内存带宽受限）：
+> **数值口径历史**：11-28 03:21 / 16:52 的旧数据（c=1 prose 184~190）是
+> **HBM 1512MHz + All-to-All** 时的成绩，已被上表取代。当时误判「线上是 552020c」
+> 导致对照的 README 版本错，实际是 642216a。
 
-| | c=1 | c=8 | c=32 |
+**低并发曾是最主要短板（2026-11-28 基线，已被 §1.3 的 PR #8 补丁大幅改善）：**
+
+| （11-28 旧数据） | c=1 | c=8 | c=32 |
 |---|---:|---:|---:|
 | prose | 68% | 76% | 84% |
 | code | 65% | 93% | 93% |
 | counting | 64% | 88% | 85% |
 
-> c=1 小 batch 时几乎全部时间在等 KV cache 读写内存 → 完全带宽受限；
-> c=32 计算与内存可重叠，带宽差距被稀释。prose 的 acc 只有 ~1.9（每步 2 token），
-> 单位 token 内存压力最大，故落后最多；code/counting acc 5.5~5.9，c=32 已到 93%。
+> 当时的判断是「c=1 完全带宽受限」——这个判断**只对了一半**。
+> 真正的元凶是 All-to-All PCIe 拥塞（见 §1.3），换 Ring 后 c=1 从 64~65% 升到 87~90%。
+> 剩下的 10~18% 差距才可能归因于带宽/拓扑。
 
 | 其他 | 值 | 备注 |
 |---|---|---|
