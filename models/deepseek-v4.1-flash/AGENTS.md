@@ -109,37 +109,76 @@ upstream **PR #8** 的修法是把 All-to-All 换成**严格 1 对 1 逐跳**：
 | `force` | **老路径**（`pcie`，All-to-All TwoShot，即拥塞源）|
 | 不设 | 拓扑检查失败时 fallback PyNCCL |
 
-#### 实测结果（2026-11-29，HBM 1728MHz，PR #8 补丁前后）
+#### 实测结果（2026-11-29，HBM 1728MHz）
 
-| 指标 | 补丁前 | 补丁后 | 变化 |
+**最终配置 = Ring all-reduce（保留）+ lm_head 门控（已回退）。**
+
+三轮对比（`bench-manual.sh --quick`）：
+
+| 指标 | 补丁前 | Ring + lm_head NCCL | **Ring + lm_head CuTe（最终）** |
 |---|---:|---:|---:|
-| **counting c=1** | 476.0 | **630.4** | **+32.4%** |
-| **code c=1** | 423.9 | **559.5** | **+32.0%** |
-| prose c=1 | 200.2 | 227.0 | +13.4% |
-| prose c=8 | 853.1 | **1018.1** | **+19.3%** |
-| code c=8 | 2077.1 | 1945.5 | −6.3% |
-| counting c=8 | 2503.3 | 2310.0 | −7.7% |
-| counting c=32 | 3704.9 | 3456.9 | −6.7% |
-| **prefill 64K** | 9375.7 | 9153.6 | **−2.4%** |
-| **prefill 128K** | 9343.6 | 9103.7 | **−2.6%** |
+| **counting c=1** | 476.0 | 630.4 | **628.6（+32.1%）** |
+| **code c=1** | 423.9 | 559.5 | **558.0（+31.6%）** |
+| prose c=1 | 200.2 | 227.0 | 224.5 |
+| prose c=8 | 853.1 | 1018.1 | 988.0 |
+| **code c=8** | 2077.1 | 1945.5 | **2058.7** |
+| **counting c=8** | 2503.3 | 2310.0 | **2475.3** |
+| **counting c=32** | 3704.9 | 3456.9 | **3695.0** |
+| code c=32 | 3396.4 | 3119.8 | 3338.3 |
+| **prefill 64K** | 9375.7 | 9153.6 | **9232.0** |
+| **prefill 128K** | 9343.6 | 9103.7 | **9268.4** |
 
-用户实际对话场景（`~/git/system/test_tps.py`，流式 4096 token）：**229.8 → 281 tok/s（+22%）**，
+**vs README 达成率（最终配置）：**
+
+| mode | c=1 | c=8 | c=32 |
+|---|---:|---:|---:|
+| prose | 80.7% | 89.9% | **93.9%** |
+| code | **89.7%** | **96.2%** | 92.1% |
+| counting | **87.5%** | 89.5% | 85.7% |
+
+用户实际对话（`~/git/system/test_tps.py`，流式 4096 token）：229.8 → **281 tok/s（+22%）**，
 首次超过 README prose c=1 的 278.3。
 
-#### 取舍（已确认维持现状）
+#### 关键发现：`columns.py` 的 lm_head 门控必须**关掉**
 
-- **收益**：c=1 decode +32%，正好是流式对话的场景
-- **代价**：c=8 code/counting −7%，prefill −2.5%（首字延迟 +0.14s @128K）
-- 原因：Ring 6 跳在大数据量时是纯开销，只在**小 batch + 拥塞敏感**时占优
-- **结论**：用户最多用到 c=8，且以 prose 类长文本为主（c=8 prose 反而 +19%），净收益明确
+PR #8 在 `columns.py` 加了「`pcie_node` 下 `size > 64` 跳过 `AmpereAllGather`」，
+让 lm_head 的 column gather 改走 NCCL Ring。作者在 **170HX + EPYC Rome** 上测得
+`1031µs → 100µs`（10.3×）。
 
-#### 改过的文件（3 个，PR #8 补丁）
+**在 A100 80GB + EPYC 3773（Milan）上结论相反，走 NCCL 更慢：**
 
-| 文件 | 改动 |
+| | counting c=8 | counting c=32 | prefill 64K |
+|---|---:|---:|---:|
+| lm_head 走 NCCL | 2310.0 | 3456.9 | 9153.6 |
+| **lm_head 走 CuTe（回退）** | **2475.3** | **3695.0** | **9232.0** |
+| 差异 | **+7.2%** | **+6.9%** | +0.9% |
+
+原因推测与作者的回复一致：Rome 的 NBIO posted-write credit starvation 严重得多
+（TwoShot 崩到 ~13µs/row），所以 NCCL Ring 的相对优势被放大；我们的 Milan 拥塞轻，
+CuTe All-to-All 的 lm_head 本身就不慢，NCCL 的额外开销反而成为净损失。
+
+**结论：只保留 all_reduce.py + mhc.py 的改动，columns.py 的改动要回退。**
+
+切换工具：`scripts/ab-lmhead.sh on|off|status`（改完需重启）。
+
+#### 已排除的方向
+
+| 尝试 | 结果 |
 |---|---|
-| `all_reduce.py` | `pcie_node` 分支 + `RecDoubleAllReducePostCollapse` + `RingAllReduceW2SplitKPostCollapse` |
-| `columns.py` | `pcie_node` 下 `size > 64` 跳过 `AmpereAllGather`（lm_head 走 NCCL Ring，10.3×）|
-| `mhc.py` | `use_recdouble_oneshot=(topo == "pcie_node")` |
+| `NCCL_PROTO=Simple` | **有害**：prefill -0.9% 没恢复，c=1 反而掉 1.5~1.9%。不设 |
+| `columns.py` lm_head → NCCL | **有害**：c=8/c=32 掉 7%（见上），已回退 |
+
+> 注：`dsv41_opt_profile.apply()` 只在 `pcie_opt=="force"` 或有共享 switch 时设
+> `NCCL_PROTO=Simple`；我们用 `=1` 且 NODE 拓扑，条件不成立，保持自动选择是对的。
+> （PR #8 作者曾推测 `=1` 会设 Simple，实测恰好相反——`force` 才设。）
+
+#### 改过的文件（2 个保留，1 个已回退）
+
+| 文件 | 状态 | 改动 |
+|---|---|---|
+| `all_reduce.py` | **保留** | `pcie_node` 分支 + `RecDoubleAllReducePostCollapse` + `RingAllReduceW2SplitKPostCollapse` |
+| `mhc.py` | **保留** | `use_recdouble_oneshot=(topo == "pcie_node")` |
+| `columns.py` | **已回退** | PR #8 的 lm_head 门控已移除（见上）|
 
 > ⚠️ PR #8 的 diff 基于 `5470fe0`（比我们的 642216a 新），hunk #10 需手工补：
 > 在 `self.w2_splitk_kernels` 循环里追加 `self.ring_w2_splitk_kernels[...] = _ring_w2_splitk_kernel(...)`
@@ -305,28 +344,32 @@ mailbox P2P 在 20b5 的完整解锁方法、force/SYS 的调优数据（c=32 +7
 | **不要用 nocache / O_DIRECT** | 实测比 page cache 慢 28%，且与 mmap 不兼容会让 safetensors 加载失败，见 §5.1 |
 | **`shutdown -h` 后要手动开机** | `-h` 是 poweroff 不是 reboot；超频的 PLM 写入需冷启动 POSTBL 窗口 |
 | **`AR_MODE` 用默认 lamport（`COLLECTIVES=1`）** | 走 PR #8 的 `pcie_node` Ring+RecDouble；改成 `force` 会退回 All-to-All 拥塞路径，c=1 掉 32%。见 §1.3 |
-| **PR #8 补丁改了 3 个 .py** | `all_reduce.py`/`columns.py`/`mhc.py`，重装 vllm 会丢失；用 `rollback-pr8.sh --list` 查备份，见 §1.3 |
+| **PR #8 只保留 2 个文件** | `all_reduce.py`+`mhc.py` 保留；**`columns.py` 的 lm_head 门控必须回退**（我们机器上走 NCCL 反而慢 7%）。重装 vllm 会全丢，用 `rollback-pr8.sh --list` 查备份，见 §1.3 |
+| **别加 `NCCL_PROTO=Simple`** | 实测有害：prefill 没恢复，c=1 掉 1.5~1.9%。保持不设，见 §1.3 |
 
 ## 5. 关键数字（对照基准）
 
-| 指标 | 值（2026-11-29，PR #8 后） | 备注 |
+| 指标 | 值（2026-11-29 最终配置） | 备注 |
 |---|---|---|
-| decode c=1 prose | **227.0 tok/s** | 9.66 ms/步，acc 1.93 |
-| decode c=1 code | **559.5 tok/s** | 9.96 ms/步 |
-| decode c=1 counting | **630.4 tok/s** | 9.42 ms/步，acc 5.88 |
-| decode c=8 prose | 1018.1 tok/s | 13.64 ms/步 |
-| decode c=8 counting | 2310.0 tok/s | 20.75 ms/步 |
-| decode c=32 counting | 3456.9 tok/s | 55.52 ms/步 |
-| prefill 64K / 128K | 9153.6 / 9103.7 tok/s | c=1, cold |
+| decode c=1 prose | **224.5 tok/s** | 8.42 ms/步，acc 1.89 |
+| decode c=1 code | **558.0 tok/s** | 9.98 ms/步 |
+| decode c=1 counting | **628.6 tok/s** | 9.45 ms/步，acc 5.88 |
+| decode c=8 prose | 988.0 tok/s | 14.25 ms/步 |
+| decode c=8 counting | **2475.3 tok/s** | 19.37 ms/步 |
+| decode c=32 counting | **3695.0 tok/s** | 51.95 ms/步 |
+| prefill 64K / 128K | 9232.0 / 9268.4 tok/s | c=1, cold |
 | 实际对话（test_tps.py）| **281 tok/s** | 流式 4096 token，**已超 README 的 278.3** |
 
 **vs 最新 README（`origin/main@14049d3`）达成率：**
 
 | mode | c=1 | c=8 | c=32 |
 |---|---:|---:|---:|
-| prose | 81.6% | 92.7% | 89.3% |
-| code | **90.0%** | 90.9% | 86.1% |
-| counting | **87.7%** | 83.5% | 80.2% |
+| prose | 80.7% | 89.9% | **93.9%** |
+| code | **89.7%** | **96.2%** | 92.1% |
+| counting | **87.5%** | 89.5% | 85.7% |
+
+> **最终配置 = Ring all-reduce + lm_head 走 CuTe（回退 PR #8 的 columns.py 改动）。**
+> c=8/c=32 因此从 −7% 恢复到接近补丁前水平，而 c=1 的 Ring 收益完整保留。
 
 > 相较 11-28 的基线（c=1 只有 66~72%），PR #8 补丁把低并发差距从 ~30% 收窄到 10~18%。
 > 剩余差距推测仍是 NODE 拓扑（无共享 PCIe switch）导致，已在 issue #6 追问作者硬件。
