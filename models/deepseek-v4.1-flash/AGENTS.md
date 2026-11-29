@@ -183,6 +183,36 @@ CuTe All-to-All 的 lm_head 本身就不慢，NCCL 的额外开销反而成为�
 > ⚠️ PR #8 的 diff 基于 `5470fe0`（比我们的 642216a 新），hunk #10 需手工补：
 > 在 `self.w2_splitk_kernels` 循环里追加 `self.ring_w2_splitk_kernels[...] = _ring_w2_splitk_kernel(...)`
 
+#### ⚠️ 升级到新版 vllm 时必须回退**两处** AmpereAllGather 门控（2026-11-30 核查）
+
+PR #8 已合入 `vllm` 分支（`c9c314e0`），随后又有一个同思路的提交
+`3009952c`「skip AmpereAllGather in indexer on pcie_node」。两者都在
+`pcie_node` 拓扑下把 CuTe AllGather 换成 NCCL，**在 A100+EPYC 3773 上实测是负收益**。
+
+升级后需要回退的代码块：
+
+| 文件 | 要删的代码 | 我们实测的效果 |
+|---|---|---|
+| `columns.py` | `if topo == "pcie_node" and size > 64: continue`（在 `init_column_gathers` 的循环内）| c=8 **−7.2%**、c=32 **−6.9%** |
+| **`indexer.py`** | **`if topo == "pcie_node": return`**（在 `init_ampere_all_gather` 内，注释说 8KB/row）| **未实测，但同思路，预计同样负收益** |
+
+indexer 的 row 只有 **8 KB**（`index_topk * 4`），比 lm_head 的 64.6 KB 更小，
+6 跳 Ring 的相对开销更大 —— **更应该留在 CuTe 路径**。
+
+**为什么作者测出来是正收益**：他在 EPYC Rome + 170HX 上，All-to-All 崩到
+0.75 GB/s（Rome 的 NBIO credit starvation 极严重）；我们 Milan 代拥塞轻得多，
+CuTe AllGather 本身就不慢。
+
+**核查方法**（升级后立刻跑）：
+
+```bash
+ssh amdn223 'SP=/miniconda3/envs/vllm-dsv41-a100-v2/lib/python3.12/site-packages/vllm/models/deepseek_v41/nvidia
+grep -n "pcie_node\" and size > 64" $SP/specialized_decode/ampere/columns.py   # 有输出=需要回退
+grep -n "if topo == \"pcie_node\":" $SP/specialized_decode/ampere/indexer.py   # 有输出=需要回退'
+```
+
+回退后用 `bench-manual.sh --quick` 对比 c=8/c=32（以本节 §1.3 的最终数据为基准）。
+
 #### 回滚
 
 ```bash
@@ -345,6 +375,7 @@ mailbox P2P 在 20b5 的完整解锁方法、force/SYS 的调优数据（c=32 +7
 | **`shutdown -h` 后要手动开机** | `-h` 是 poweroff 不是 reboot；超频的 PLM 写入需冷启动 POSTBL 窗口 |
 | **`AR_MODE` 用默认 lamport（`COLLECTIVES=1`）** | 走 PR #8 的 `pcie_node` Ring+RecDouble；改成 `force` 会退回 All-to-All 拥塞路径，c=1 掉 32%。见 §1.3 |
 | **PR #8 只保留 2 个文件** | `all_reduce.py`+`mhc.py` 保留；**`columns.py` 的 lm_head 门控必须回退**（我们机器上走 NCCL 反而慢 7%）。重装 vllm 会全丢，用 `rollback-pr8.sh --list` 查备份，见 §1.3 |
+| **升级 vllm 后要回退两处 AllGather 门控** | `columns.py`（size>64）**和** `indexer.py`（`if topo == "pcie_node": return`）都要删，否则 c=8/c=32 掉 7%。核查命令见 §1.3 |
 | **别加 `NCCL_PROTO=Simple`** | 实测有害：prefill 没恢复，c=1 掉 1.5~1.9%。保持不设，见 §1.3 |
 
 ## 5. 关键数字（对照基准）
